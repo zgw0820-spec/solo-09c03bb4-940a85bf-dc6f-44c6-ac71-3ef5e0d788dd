@@ -1,0 +1,152 @@
+{
+  "seed": 20261210,
+  "wal": {
+    "path": "wal/wal.log",
+    "size": 1388,
+    "torn_frame_offset": 1337,
+    "offsets": {
+      "commit_tx1": 309,
+      "commit_tx2": 550,
+      "begin_tx10": 580,
+      "sample_tx10_a": 601,
+      "begin_tx11": 697,
+      "sample_tx11": 718,
+      "sample_tx10_b": 814,
+      "commit_tx11_seq4": 908,
+      "begin_tx12": 938,
+      "tomb_tx12": 959,
+      "commit_tx12_seq3": 1022,
+      "begin_tx13": 1052,
+      "sample_tx13_rewrite": 1073,
+      "commit_tx13_seq5": 1169,
+      "begin_tx21": 1199,
+      "sample_tx21": 1220,
+      "begin_tx20": 1316
+    }
+  },
+  "segment": "segments/seg-000001-fixture.dat",
+  "residuals": [
+    "segments/tmp/compact-deadbeef.dat.tmp",
+    "segments/compact-residual-000002.tmp",
+    "meta/state.json.tmp"
+  ],
+  "expected": {
+    "committed_tx_ids": [
+      1,
+      2,
+      11,
+      12,
+      13,
+      30,
+      31
+    ],
+    "discarded_tx_ids": [
+      10,
+      20,
+      21
+    ],
+    "out_of_order": [
+      {
+        "tx_id": 12,
+        "seq": 3,
+        "after_seq": 4
+      }
+    ],
+    "max_seq": 7,
+    "next_seq_after_recovery": 8,
+    "visible_samples": [
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 11.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 3000,
+        "value": 30.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h2",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 1.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h2",
+          "env": "prod"
+        },
+        "ts": 2000,
+        "value": 2.0
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h2",
+          "env": "prod"
+        },
+        "ts": 4000,
+        "value": 40.0
+      },
+      {
+        "metric": "net.rx",
+        "labels": {
+          "host": "h1",
+          "iface": "eth0"
+        },
+        "ts": 500,
+        "value": 123.45
+      }
+    ],
+    "hidden_after_recovery": [
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 1000,
+        "value": 10.0,
+        "reason": "tombstone seq=3 masks seq=1"
+      },
+      {
+        "metric": "cpu.usage",
+        "labels": {
+          "host": "h1",
+          "env": "prod"
+        },
+        "ts": 2000,
+        "value": 20.0,
+        "reason": "closed interval includes 2000"
+      },
+      {
+        "metric": "mem.used",
+        "labels": {
+          "host": "h1",
+          "env": "dev"
+        },
+        "ts": 1000,
+        "value": 5.0,
+        "reason": "tombstone seq=7 masks seq=2"
+      }
+    ],
+    "discarded_sample_values": [
+      999.0,
+      888.0,
+      777.0,
+      42.0
+    ]
+  }
+}

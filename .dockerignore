@@ -1,0 +1,13 @@
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+tests/
+scripts/
+*.md
+data/
+ts-data/
+fixture-disk/
+/tmp/

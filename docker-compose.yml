@@ -1,0 +1,56 @@
+# TSStore 服务编排。
+#   docker compose up -d            # 启动 API（默认 8080 端口，数据在命名卷 tsstore-data）
+#   docker compose logs -f tsstore
+#   docker compose down             # 停止（卷保留）；加 -v 会删除数据
+#
+# 异常盘面演练（可选 tools profile）:
+#   docker compose --profile tools run --rm fixture
+#   docker compose --profile tools run --rm recover-fixture
+#   docker compose --profile tools up -d fixture   # 生成后退出
+services:
+  tsstore:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tsstore-local:1.0.0
+    container_name: tsstore-gateway
+    restart: unless-stopped
+    ports:
+      - "${TSSTORE_PORT:-8080}:8080"
+    volumes:
+      - tsstore-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 2s
+
+  # 生成内置可重复异常盘面到共享卷 /fixture
+  fixture:
+    profiles: ["tools"]
+    image: tsstore-local:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["fixture", "--out", "/fixture", "--force"]
+    volumes:
+      - tsstore-fixture:/fixture
+
+  # 对异常盘面执行恢复并打印报告（一次性）。
+  # 用法（先 fixture 生成，再 recover）:
+  #   docker compose --profile tools run --rm fixture
+  #   docker compose --profile tools run --rm recover-fixture
+  recover-fixture:
+    profiles: ["tools"]
+    image: tsstore-local:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["recover", "--data-dir", "/fixture", "--json"]
+    volumes:
+      - tsstore-fixture:/fixture
+
+volumes:
+  tsstore-data:
+  tsstore-fixture:

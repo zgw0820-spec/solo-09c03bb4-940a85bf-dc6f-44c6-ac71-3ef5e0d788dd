@@ -1,0 +1,3 @@
+# TSStore 仅使用 Python 3.11+ 标准库（http.server / threading / struct / zlib /
+# fcntl / json / sqlite 均不需要），没有任何第三方运行时依赖。
+# 此文件保留给可能的离线安装流程；`pip install -r requirements.txt` 不会安装任何包。
