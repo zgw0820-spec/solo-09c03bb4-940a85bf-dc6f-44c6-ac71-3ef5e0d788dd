@@ -21,7 +21,9 @@ import shutil
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from bisect import bisect_left, bisect_right, insort
+from dataclasses import dataclass
+from heapq import heappop, heappush
 from pathlib import Path
 
 from . import codec as C
@@ -97,6 +99,22 @@ class Snapshot:
         }
 
 
+class _QueryStream:
+    """一次查询中某条匹配序列在闭区间内的升序时间轴切片 + 归并游标。"""
+
+    __slots__ = ("rank", "sr", "uid", "ts_list", "lo", "hi", "pos")
+
+    def __init__(self, *, rank: int, sr: SeriesRecord, ts_list: list[int],
+                 lo: int, hi: int):
+        self.rank = rank
+        self.sr = sr
+        self.uid = sr.uid
+        self.ts_list = ts_list
+        self.lo = lo
+        self.hi = hi
+        self.pos = lo
+
+
 class Engine:
     def __init__(self, root: str | os.PathLike):
         self.layout = Layout.for_root(root)
@@ -108,6 +126,14 @@ class Engine:
         self.series: dict[bytes, SeriesRecord] = {}
         self.key_index: dict[tuple[str, tuple[tuple[str, str], ...]], bytes] = {}
         self.points: dict[bytes, dict[int, list[PointVersion]]] = {}
+        # 查询索引：每个序列按毫秒升序的去重时间戳（与 points[uid] 的键一致），
+        # 以及“身份命中该序列”的墓碑（按 seq 升序）。所有索引只在 _mu 内维护。
+        self.ts_sorted: dict[bytes, list[int]] = {}
+        self.tomb_by_series: dict[bytes, list[TombRecord]] = {}
+        # boundary_seq -> {uid: 可见性位掩码}：位 j 对应 ts_sorted[uid][j]
+        # 在该边界视图下是否可见。紧凑 bigint（5 万位≈6.7KiB/序列），
+        # 区间计数/首末用位运算在 C 层完成，避免 limit 查询仍全量 Python 扫描。
+        self._view_masks: dict[int, dict[bytes, int]] = {}
         self.tombs: list[TombRecord] = []
         self.snapshots: dict[str, Snapshot] = {}
 
@@ -164,6 +190,8 @@ class Engine:
 
         # 3) 恢复持久化的只读快照（清单 + pin 硬链接）
         eng._load_snapshot_manifests()
+        # 4) 依据装载完成的状态重建查询索引（排序时间轴 / 按序列归组墓碑）
+        eng._rebuild_query_indexes_locked()
         return eng
 
     def close(self) -> None:
@@ -261,35 +289,203 @@ class Engine:
             self.key_index[key] = uid
             self.series[uid] = SeriesRecord(uid=uid, metric=metric, labels=dict(labels))
             self.points.setdefault(uid, {})
+            self.ts_sorted[uid] = []
+            # 晚到的序列也要能看到此前已写入、身份命中它的墓碑
+            self.tomb_by_series[uid] = [
+                t for t in self.tombs
+                if point_matches(metric, labels, t.spec())
+            ]
+            self._invalidate_view_masks_locked()
         return uid
+
+    def _invalidate_view_masks_locked(self) -> None:
+        """时间轴插入新毫秒/新序列会改变位掩码与时间轴下标的对齐，
+        旧边界掩码全部失效（下次查询按当前时间轴惰性重建）。"""
+        if self._view_masks:
+            self._view_masks.clear()
+
+    def _append_version_locked(self, uid: bytes, ts: int, pv: PointVersion) -> None:
+        """追加一个版本并维护按 ts 升序的时间轴索引；版本按 seq 升序排列。"""
+        by_ts = self.points.setdefault(uid, {})
+        versions = by_ts.get(ts)
+        if versions is None:
+            by_ts[ts] = [pv]
+            ts_list = self.ts_sorted.get(uid)
+            if ts_list is None:
+                self.ts_sorted[uid] = [ts]
+            else:
+                insort(ts_list, ts)
+            # 新毫秒槽位改变时间轴下标布局：缓存的位置掩码必须作废
+            self._invalidate_view_masks_locked()
+        else:
+            # 正常路径 seq 单调递增；线性插入保证恢复/乱序装载后版本仍按 seq 有序
+            if versions and pv.seq < versions[-1].seq:
+                pos = 0
+                while pos < len(versions) and versions[pos].seq <= pv.seq:
+                    pos += 1
+                versions.insert(pos, pv)
+            else:
+                versions.append(pv)
+
+    def _index_tomb_locked(self, rec: TombRecord) -> None:
+        """新墓碑归组到所有身份命中的已注册序列（调用时 self.tombs 已含 rec）。"""
+        spec = rec.spec()
+        for uid, sr in self.series.items():
+            if point_matches(sr.metric, sr.labels, spec):
+                self.tomb_by_series.setdefault(uid, []).append(rec)
+
+    def _rebuild_query_indexes_locked(self) -> None:
+        """从 points/tombs 全量重建查询索引（打开盘面/恢复后调用一次）。"""
+        self.ts_sorted = {}
+        for uid, by_ts in self.points.items():
+            self.ts_sorted[uid] = sorted(by_ts.keys())
+            for versions in by_ts.values():
+                if len(versions) > 1:
+                    versions.sort(key=lambda p: p.seq)
+        self.tomb_by_series = {uid: [] for uid in self.series}
+        for t in self.tombs:  # open 中已按 seq 排序
+            spec = t.spec()
+            for uid, sr in self.series.items():
+                if point_matches(sr.metric, sr.labels, spec):
+                    self.tomb_by_series.setdefault(uid, []).append(t)
 
     def _head_seq_locked(self) -> int:
         return self.next_seq - 1
 
     def _visible_point_locked(self, uid: bytes, ts: int,
                               boundary: int | None) -> PointVersion | None:
-        """返回某 (序列,毫秒) 在边界视图下当前可见的最新版本。"""
+        """返回某 (序列,毫秒) 在边界视图下当前可见的最新版本。
+
+        等价于旧的“新版本优先 + 逐墓碑序号守卫”判定，但利用时间轴/按序列
+        墓碑索引把每次裁决降到 O(命中墓碑数)，且不做任何排序/字典分配。
+
+        关键归约：对同一槽位，版本与命中墓碑按全局 seq 交错后，边界 b 下
+        可见 iff seq<=b 的最后一个影响事件是“样本版本”。因此只需取
+        seq<=b 的最高版本 p，再检查是否存在 ``p.seq < t.seq <= b`` 且
+        时间闭区间命中的墓碑；若存在则所有更旧版本也被同一墓碑屏蔽。
+        """
         versions = self.points.get(uid, {}).get(ts)
         if not versions:
             return None
-        sr = self.series.get(uid)
-        metric = sr.metric if sr else None
-        labels = sr.labels if sr else {}
-        for p in sorted(versions, key=lambda x: x.seq, reverse=True):
-            if boundary is not None and p.seq > boundary:
-                continue
-            masked = False
+        p: PointVersion | None = None
+        if boundary is None:
+            p = versions[-1]
+        else:
+            for cand in reversed(versions):
+                if cand.seq <= boundary:
+                    p = cand
+                    break
+        if p is None:
+            return None
+        tombs = self.tomb_by_series.get(uid)
+        if tombs is None:
+            # 不变量兜底：索引缺失时走全局墓碑完整判定
+            sr = self.series.get(uid)
+            metric = sr.metric if sr else None
+            labels = sr.labels if sr else {}
             for t in self.tombs:
                 if boundary is not None and t.seq > boundary:
                     continue
                 if p.seq >= t.seq:
-                    continue  # 序号守卫：墓碑只屏蔽更早序号的命中点
+                    continue
                 if t.hits(metric or "", labels, ts):
-                    masked = True
-                    break
-            if not masked:
-                return p
-        return None
+                    return None
+            return p
+        for t in tombs:  # 按 seq 升序
+            if boundary is not None and t.seq > boundary:
+                break
+            if t.seq <= p.seq:
+                continue  # 序号守卫：墓碑只屏蔽更早序号的命中点
+            if ts_in_closed_range(ts, t.t_from, t.t_to):
+                return None
+        return p
+
+    # ------------------------------------------------- boundary view bitmasks
+    def _view_masks_for_locked(self, boundary: int) -> dict[bytes, int]:
+        """返回（必要时构建并缓存）某边界 seq 下各序列的可见性位掩码。
+
+        掩码是不可变边界视图的纯函数：同一 ``boundary`` 的结果永远一致，
+        因此快照边界在创建时预建后，后续所有查询共享；进程重启后缓存为空，
+        查询时按磁盘装载的版本链惰性重建（语义不变）。
+        """
+        masks = self._view_masks.get(boundary)
+        if masks is None:
+            masks = self._build_view_masks_locked(boundary)
+            self._view_masks[boundary] = masks
+        return masks
+
+    def _build_view_masks_locked(self, boundary: int) -> dict[bytes, int]:
+        """构建边界掩码。
+
+        沿时间轴升序做墓碑闭区间扫描：把每个在 ``boundary`` 内的本序列墓碑
+        按 from 激活、按 to 过期，用最大堆维护当前覆盖该毫秒的最大墓碑 seq；
+        槽位可见 iff 存在 ``seq<=boundary`` 的版本 p 且
+        ``p.seq >= max(覆盖墓碑 seq)``（与 ``_visible_point_locked`` 同归约）。
+        复杂度 O(n + t log t)，t 为命中本序列的墓碑数。
+        """
+        neg_inf = -(1 << 63)
+        pos_inf = (1 << 63) - 1
+        masks: dict[bytes, int] = {}
+        for uid, sr in self.series.items():
+            ts_list = self.ts_sorted.get(uid)
+            if ts_list is None:  # 不变量兜底
+                ts_list = sorted(self.points.get(uid, {}).keys())
+            n = len(ts_list)
+            if n == 0:
+                masks[uid] = 0
+                continue
+            tombs = [t for t in self.tomb_by_series.get(uid, ())
+                     if t.seq <= boundary]
+            starts = sorted(
+                tombs,
+                key=lambda t: neg_inf if t.t_from is None else t.t_from)
+            heap: list[tuple[int, int, int]] = []
+            sp = 0
+            buf = bytearray((n + 7) >> 3)
+            by_ts = self.points.get(uid, {})
+            for j, ts in enumerate(ts_list):
+                while sp < len(starts):
+                    t = starts[sp]
+                    if t.t_from is not None and t.t_from > ts:
+                        break
+                    heappush(heap, (-t.seq,
+                                    t.t_to if t.t_to is not None else pos_inf,
+                                    sp))
+                    sp += 1
+                while heap and heap[0][1] < ts:  # 闭区间：to 仍命中 to 本身
+                    heappop(heap)
+                max_tomb_seq = -heap[0][0] if heap else None
+                pseq: int | None = None
+                versions = by_ts.get(ts)
+                if versions:
+                    for cand in reversed(versions):
+                        if cand.seq <= boundary:
+                            pseq = cand.seq
+                            break
+                if pseq is not None and (
+                        max_tomb_seq is None or pseq >= max_tomb_seq):
+                    buf[j >> 3] |= 1 << (j & 7)
+            masks[uid] = int.from_bytes(buf, "little")
+        return masks
+
+    @staticmethod
+    def _mask_range_stats(mask: int, lo: int, hi: int,
+                          ts_list: list[int]) -> tuple[int, int | None, int | None]:
+        """位掩码上的闭索引区间 [lo,hi) 统计：可见点数 / 首个 ts / 末个 ts。"""
+        width = hi - lo
+        if width <= 0:
+            return 0, None, None
+        seg = (mask >> lo) & ((1 << width) - 1)
+        count = seg.bit_count()
+        if count == 0:
+            return 0, None, None
+        first_rel = (seg & -seg).bit_length() - 1
+        last_rel = seg.bit_length() - 1
+        return count, ts_list[lo + first_rel], ts_list[lo + last_rel]
+
+    @staticmethod
+    def _mask_bit(mask: int, pos: int) -> bool:
+        return ((mask >> pos) & 1) != 0
 
     def _append_wal(self, blob: bytes) -> None:
         self.layout.wal_dir.mkdir(parents=True, exist_ok=True)
@@ -409,10 +605,9 @@ class Engine:
             self._append_wal(b"".join(frames))
 
             for s in new_records:
-                self._register_series_locked(s["metric"], s["labels"])
-                self.points.setdefault(s["uid"], {}).setdefault(s["ts"], []).append(
-                    PointVersion(uid=s["uid"], ts=s["ts"], value=s["value"],
-                                 seq=seq, tx_id=tx_id))
+                uid = self._register_series_locked(s["metric"], s["labels"])
+                self._append_version_locked(uid, s["ts"], PointVersion(
+                    uid=uid, ts=s["ts"], value=s["value"], seq=seq, tx_id=tx_id))
             self.next_seq += 1
             self.next_tx += 1
             self._persist_state()
@@ -460,6 +655,7 @@ class Engine:
             rec = TombRecord(seq=seq, tx_id=tx_id, metric=metric,
                               matchers=matchers, t_from=t_from, t_to=t_to)
             self.tombs.append(rec)
+            self._index_tomb_locked(rec)
             self.next_seq += 1
             self.next_tx += 1
             self._persist_state()
@@ -478,15 +674,17 @@ class Engine:
         metric = normalize_metric(metric)
         labels = normalize_labels(labels)
         uid = self._register_series_locked(metric, labels)
-        self.points.setdefault(uid, {}).setdefault(ts, []).append(
-            PointVersion(uid=uid, ts=ts, value=float(value), seq=seq, tx_id=tx_id))
+        self._append_version_locked(uid, ts, PointVersion(
+            uid=uid, ts=ts, value=float(value), seq=seq, tx_id=tx_id))
 
     def _apply_tomb_spec(self, rec: dict, seq: int, tx_id: int) -> None:
         matchers = [Matcher(m["key"], m.get("op", "="), str(m["value"]))
                     for m in rec.get("matchers", [])]
-        self.tombs.append(TombRecord(
+        tomb = TombRecord(
             seq=seq, tx_id=tx_id, metric=rec.get("metric"),
-            matchers=matchers, t_from=rec.get("from"), t_to=rec.get("to")))
+            matchers=matchers, t_from=rec.get("from"), t_to=rec.get("to"))
+        self.tombs.append(tomb)
+        self._index_tomb_locked(tomb)
 
     # ---------------------------------------------------------------- query
     def query(self, body: dict) -> dict:
@@ -516,64 +714,116 @@ class Engine:
                 boundary = snap.seq
                 snap_info = snap.to_dict()
             head_seq = self._head_seq_locked()
+            eff_boundary = boundary if boundary is not None else head_seq
+            view_masks = self._view_masks_for_locked(eff_boundary)
 
-            samples: list[dict] = []
-            series_out: list[dict] = []
-            for uid, sr in self.series.items():
+            # 候选序列按全局次序键 (metric, 归一标签 canonical JSON) 升序排列；
+            # rank 即同一毫秒跨网关/序列的并列次序，与旧全量排序的 sort_key 一致。
+            candidates: list[tuple[tuple[str, str], SeriesRecord]] = []
+            for sr in self.series.values():
                 if metric is not None and sr.metric != metric:
                     continue
                 if not all(m.matches(sr.labels) for m in matchers):
                     continue
-                count = 0
-                first_ts = None
-                last_ts = None
-                for ts in sorted(self.points.get(uid, {}).keys()):
-                    if not ts_in_closed_range(ts, t_from, t_to):
-                        continue
-                    p = self._visible_point_locked(uid, ts, boundary)
-                    if p is None:
-                        continue
-                    count += 1
-                    first_ts = ts if first_ts is None else min(first_ts, ts)
-                    last_ts = ts if last_ts is None else max(last_ts, ts)
-                    samples.append({
-                        "metric": sr.metric,
-                        "labels": dict(sr.labels),
-                        "series_id": uid_hex(uid),
-                        "ts": ts,
-                        "value": p.value,
-                        "seq": p.seq,
-                    })
+                tie = (sr.metric, canonical_labels_json(sr.labels))
+                candidates.append((tie, sr))
+            candidates.sort(key=lambda c: c[0])
+
+            streams: list[_QueryStream] = []
+            for rank, (_tie, sr) in enumerate(candidates):
+                ts_list = self.ts_sorted.get(sr.uid)
+                if ts_list is None:  # 不变量兜底
+                    ts_list = sorted(self.points.get(sr.uid, {}).keys())
+                lo = bisect_left(ts_list, t_from) if t_from is not None else 0
+                hi = bisect_right(ts_list, t_to) if t_to is not None else len(ts_list)
+                if lo < hi:
+                    streams.append(_QueryStream(rank=rank, sr=sr, ts_list=ts_list,
+                                                lo=lo, hi=hi))
+
+            # ---- series 聚合：同一 boundary 的位掩码上做区间位统计，
+            #      只返回整个闭区间内各存活序列的点数与首末时间。 ----
+            series_out: list[dict] = []
+            for st in streams:
+                count, first_ts, last_ts = self._mask_range_stats(
+                    view_masks.get(st.uid, 0), st.lo, st.hi, st.ts_list)
                 if count > 0:
+                    sr = st.sr
                     series_out.append({
-                        "series_id": uid_hex(uid),
+                        "series_id": uid_hex(sr.uid),
                         "metric": sr.metric,
                         "labels": dict(sr.labels),
                         "visible_samples": count,
                         "first_ts": first_ts,
                         "last_ts": last_ts,
                     })
-
-            def sort_key(s):
-                return (s["ts"], s["metric"],
-                        canonical_labels_json(s["labels"]))
-
-            samples.sort(key=sort_key, reverse=(order == "desc"))
-            if limit is not None:
-                samples = samples[:limit]
             series_out.sort(key=lambda s: (s["metric"],
                                            canonical_labels_json(s["labels"])))
+
+            # ---- 明细：按 (ts, rank) 的 k 路归并直接取前 limit 条，
+            #      可见性由同一 boundary 掩码判定，不再物化/排序整个区间。 ----
+            samples = self._merge_top_samples_locked(
+                streams, view_masks, eff_boundary, order, limit)
+
             return {
                 "ok": True,
                 "head_seq": head_seq,
                 "snapshot": snap_info,
-                "boundary_seq": boundary if boundary is not None else head_seq,
+                "boundary_seq": eff_boundary,
                 "range": {"from": t_from, "to": t_to, "closed": True},
                 "count": len(samples),
                 "samples": samples,
                 "series": series_out,
                 "alive_series": len(series_out),
             }
+
+    def _merge_top_samples_locked(self, streams: list["_QueryStream"],
+                                  view_masks: dict[bytes, int],
+                                  boundary: int, order: str,
+                                  limit: int | None) -> list[dict]:
+        """跨序列按全局键归并取前 N 条可见样本（asc/desc）。
+
+        每路是一条按毫秒升序的时间轴切片；堆顶即全局下一条候选。
+        可见性以边界位掩码 O(1) 判定，被墓碑/边界隐藏的槽位直接跳过，
+        输出严格按原全局顺序 ``(ts, metric, canonical_labels)``（desc 逆序）。
+        """
+        if not streams:
+            return []
+        desc = order == "desc"
+        step = -1 if desc else 1
+        heap: list[tuple[tuple[int, int], int]] = []
+        for sid, st in enumerate(streams):
+            st.pos = st.hi - 1 if desc else st.lo
+            ts = st.ts_list[st.pos]
+            key = (-ts, -st.rank) if desc else (ts, st.rank)
+            heappush(heap, (key, sid))
+
+        out: list[dict] = []
+        while heap:
+            _key, sid = heappop(heap)
+            st = streams[sid]
+            pos = st.pos
+            ts = st.ts_list[pos]
+            st.pos += step
+            mask = view_masks.get(st.uid, 0)
+            if self._mask_bit(mask, pos):
+                p = self._visible_point_locked(st.uid, ts, boundary)
+                if p is not None:
+                    sr = st.sr
+                    out.append({
+                        "metric": sr.metric,
+                        "labels": dict(sr.labels),
+                        "series_id": uid_hex(sr.uid),
+                        "ts": ts,
+                        "value": p.value,
+                        "seq": p.seq,
+                    })
+                    if limit is not None and len(out) >= limit:
+                        break
+            if st.lo <= st.pos < st.hi:
+                nts = st.ts_list[st.pos]
+                nkey = (-nts, -st.rank) if desc else (nts, st.rank)
+                heappush(heap, (nkey, sid))
+        return out
 
     def list_series(self, body: dict | None = None) -> dict:
         body = body or {}
@@ -611,6 +861,9 @@ class Engine:
             snap = Snapshot(id=snap_id, seq=seq, created_ms=created_ms,
                              dir=snap_dir, pin_dir=pin_dir, files=pinned, name=name)
             self.snapshots[snap_id] = snap
+            # 预建该边界的可见性位掩码：之后对该快照的 limit 查询走 O(C 位运算)
+            # 聚合与 O(limit) 归并；全部快照掩码仅约数 MiB 内。
+            self._view_masks_for_locked(seq)
             return snap.to_dict()
 
     def list_snapshots(self) -> list[dict]:
@@ -630,6 +883,7 @@ class Engine:
             snap = self.snapshots.pop(snap_id, None)
             if snap is None:
                 raise NotFound(f"快照不存在或已关闭: {snap_id}")
+            self._view_masks.pop(snap.seq, None)
             shutil.rmtree(snap.dir, ignore_errors=True)
             return {"ok": True, "closed": snap_id, "seq": snap.seq}
 
